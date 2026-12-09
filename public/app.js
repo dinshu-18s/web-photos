@@ -2,8 +2,20 @@
   'use strict';
 
   const THEME_STORAGE_KEY = 'lumen_theme';
+  const API_BASE = String(window.LUMEN_API_BASE || '').replace(/\/+$/, '');
+  const FETCH_CREDENTIALS = API_BASE ? 'include' : 'same-origin';
   const PHOTO_EXTS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.gif']);
   const VIDEO_EXTS = new Set(['.mp4', '.webm', '.mov']);
+
+  function apiUrl(endpoint) {
+    return `${API_BASE}${endpoint}`;
+  }
+
+  function resolveMediaUrl(url) {
+    if (!url) return '';
+    if (/^https?:\/\//i.test(url)) return url;
+    return `${API_BASE}${url}`;
+  }
 
   function getInitialTab() {
     if (window.location.hash === '#photos') return 'photos';
@@ -16,6 +28,7 @@
     photos: [],
     videos: [],
     isUnlocked: false,
+    staticHostMode: false,
     lightboxIndex: -1,
     activeVideo: null,
     queuedFiles: [],
@@ -223,9 +236,18 @@
 
   async function syncServerSession() {
     try {
-      const res = await fetch('/api/auth/session', { credentials: 'same-origin' });
+      const res = await fetch(apiUrl('/api/auth/session'), { credentials: FETCH_CREDENTIALS });
+      const contentType = res.headers.get('content-type') || '';
+      if (!res.ok || !contentType.includes('application/json')) {
+        if (res.status === 404 || !contentType.includes('application/json')) {
+          state.staticHostMode = true;
+        }
+        setUnlocked(false);
+        return;
+      }
+      state.staticHostMode = false;
       const data = await res.json();
-      setUnlocked(Boolean(res.ok && data.authenticated));
+      setUnlocked(Boolean(data.authenticated));
     } catch {
       setUnlocked(false);
     }
@@ -436,17 +458,37 @@
 
   async function loadMedia() {
     try {
-      const res = await fetch('/api/media');
+      const res = await fetch(apiUrl('/api/media'));
+      const contentType = res.headers.get('content-type') || '';
+      if (res.status === 404 || !contentType.includes('application/json')) {
+        state.staticHostMode = true;
+        state.photos = [];
+        state.videos = [];
+        renderHomeCards();
+        renderPhotos();
+        renderVideos();
+        return;
+      }
       if (!res.ok) throw new Error('Failed to load gallery media.');
+      state.staticHostMode = false;
       const data = await res.json();
-      state.photos = Array.isArray(data.photos) ? data.photos : [];
-      state.videos = Array.isArray(data.videos) ? data.videos : [];
+      state.photos = Array.isArray(data.photos)
+        ? data.photos.map((item) => ({ ...item, url: resolveMediaUrl(item.url) }))
+        : [];
+      state.videos = Array.isArray(data.videos)
+        ? data.videos.map((item) => ({ ...item, url: resolveMediaUrl(item.url) }))
+        : [];
       renderHomeCards();
       renderPhotos();
       renderVideos();
     } catch (err) {
       photosLoading.classList.add('hidden');
-      showToast(err.message || 'Could not load media.');
+      renderHomeCards();
+      renderPhotos();
+      renderVideos();
+      if (!state.staticHostMode) {
+        showToast(err.message || 'Could not load media.');
+      }
     }
   }
 
@@ -551,9 +593,9 @@
     if (!confirmed) return;
 
     try {
-      const res = await fetch(`/api/media/${encodeURIComponent(id)}`, {
+      const res = await fetch(apiUrl(`/api/media/${encodeURIComponent(id)}`), {
         method: 'DELETE',
-        credentials: 'same-origin',
+        credentials: FETCH_CREDENTIALS,
       });
       const data = await res.json();
       if (res.status === 401) {
@@ -747,7 +789,7 @@
 
   lockSessionBtn.addEventListener('click', async () => {
     try {
-      await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' });
+      await fetch(apiUrl('/api/auth/logout'), { method: 'POST', credentials: FETCH_CREDENTIALS });
     } catch {
       // Ignore network errors on logout
     }
@@ -781,12 +823,20 @@
     unlockBtn.textContent = 'Verifying...';
 
     try {
-      const res = await fetch('/api/auth/verify', {
+      const res = await fetch(apiUrl('/api/auth/verify'), {
         method: 'POST',
-        credentials: 'same-origin',
+        credentials: FETCH_CREDENTIALS,
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ password }),
       });
+      const contentType = res.headers.get('content-type') || '';
+      if (res.status === 404 || !contentType.includes('application/json')) {
+        state.staticHostMode = true;
+        authError.textContent =
+          'Uploads require the Node.js backend server. Run "npm start" locally or deploy server.js and set LUMEN_API_BASE in public/config.js.';
+        authError.classList.remove('hidden');
+        return;
+      }
       const data = await res.json();
 
       if (!res.ok || !data.ok) {
@@ -887,7 +937,7 @@
     renderQueuedFiles();
 
     const xhr = new XMLHttpRequest();
-    xhr.open('POST', '/api/upload', true);
+    xhr.open('POST', apiUrl('/api/upload'), true);
     xhr.withCredentials = true;
 
     xhr.upload.onprogress = (evt) => {

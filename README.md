@@ -40,3 +40,8 @@ A clean, modern, responsive photo and video gallery website featuring a Home sec
 1. Open `.env` in the project root.
 2. Update `UPLOAD_PASSWORD=your-new-strong-password`.
 3. Restart the server (`npm start`). Any existing upload session cookies signed with the previous password are automatically invalidated.
+
+## GitHub Pages Deployment
+
+- `.github/workflows/static.yml` publishes `./public` directly to GitHub Pages so the root URL serves `index.html` cleanly with relative asset paths (`./styles.css`, `./config.js`, `./app.js`).
+- Because GitHub Pages only hosts static files, password-protected uploads require running `server.js` (locally via `npm start`, or on a Node host such as Render, Railway, or Fly.io) and optionally setting `window.LUMEN_API_BASE` in `public/config.js`.
