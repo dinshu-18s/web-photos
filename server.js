@@ -10,6 +10,7 @@ const { createStorageProvider } = require('./storage');
 
 const PORT = Number(process.env.PORT) || 3000;
 const UPLOAD_PASSWORD = String(process.env.UPLOAD_PASSWORD || 'admin123');
+const ALLOWED_ORIGIN = String(process.env.ALLOWED_ORIGIN || '').trim();
 const SESSION_COOKIE_NAME = 'lumen_upload_session';
 
 const ROOT_DIR = __dirname;
@@ -158,29 +159,32 @@ function extractSessionToken(req) {
   return '';
 }
 
-function setSessionCookie(req, res, token) {
+function buildCookieAttributes(req) {
   const isSecure = req.secure || req.get('x-forwarded-proto') === 'https';
+  const isCrossOrigin = Boolean(ALLOWED_ORIGIN);
   const parts = [
-    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
     'HttpOnly',
-    'SameSite=Lax',
+    isCrossOrigin && isSecure ? 'SameSite=None' : 'SameSite=Lax',
     'Path=/',
   ];
-  if (isSecure) parts.push('Secure');
+  if (isSecure || (isCrossOrigin && isSecure)) {
+    parts.push('Secure');
+  }
+  return parts;
+}
+
+function setSessionCookie(req, res, token) {
+  const parts = [`${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`, ...buildCookieAttributes(req)];
   res.setHeader('Set-Cookie', parts.join('; '));
 }
 
 function clearSessionCookie(req, res) {
-  const isSecure = req.secure || req.get('x-forwarded-proto') === 'https';
   const parts = [
     `${SESSION_COOKIE_NAME}=`,
-    'HttpOnly',
-    'SameSite=Lax',
-    'Path=/',
+    ...buildCookieAttributes(req),
     'Max-Age=0',
     'Expires=Thu, 01 Jan 1970 00:00:00 GMT',
   ];
-  if (isSecure) parts.push('Secure');
   res.setHeader('Set-Cookie', parts.join('; '));
 }
 
@@ -268,13 +272,28 @@ const deleteMediaByIdStmt = db.prepare(`
 `);
 
 const app = express();
+app.set('trust proxy', 1);
 app.disable('x-powered-by');
 app.use(express.json({ limit: '1mb' }));
 
-// Security headers & static assets
-app.use((_req, res, next) => {
+// Security headers & optional cross-origin support (e.g. GitHub Pages frontend -> Render backend)
+app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
-  next();
+  if (ALLOWED_ORIGIN) {
+    const allowedList = ALLOWED_ORIGIN.split(',').map((o) => o.trim()).filter(Boolean);
+    const reqOrigin = req.get('origin');
+    if (reqOrigin && allowedList.includes(reqOrigin)) {
+      res.setHeader('Access-Control-Allow-Origin', reqOrigin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    }
+    if (req.method === 'OPTIONS') {
+      return res.sendStatus(204);
+    }
+  }
+  return next();
 });
 
 // Block direct access to .tmp directory while serving /uploads/photos and /uploads/videos

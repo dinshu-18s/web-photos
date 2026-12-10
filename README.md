@@ -41,7 +41,8 @@ A clean, modern, responsive photo and video gallery website featuring a Home sec
 2. Update `UPLOAD_PASSWORD=your-new-strong-password`.
 3. Restart the server (`npm start`). Any existing upload session cookies signed with the previous password are automatically invalidated.
 
-## GitHub Pages Deployment
+## Live Deployment (Full-Stack Parity with `localhost:3000`)
 
-- `.github/workflows/static.yml` publishes `./public` directly to GitHub Pages so the root URL serves `index.html` cleanly with relative asset paths (`./styles.css`, `./config.js`, `./app.js`).
-- Because GitHub Pages only hosts static files, password-protected uploads require running `server.js` (locally via `npm start`, or on a Node host such as Render, Railway, or Fly.io) and optionally setting `window.LUMEN_API_BASE` in `public/config.js`.
+- **GitHub Pages (Static UI)**: `.github/workflows/static.yml` publishes `./public` directly to GitHub Pages so `https://dinshu-18s.github.io/web-photos/` serves `index.html` cleanly with relative asset paths (`./styles.css`, `./config.js`, `./app.js`).
+- **Node.js Backend (`render.yaml`)**: Because GitHub Pages only hosts static files, deploy this repository to Render (using the included `render.yaml` Blueprint) or Railway/Fly.io to get full-stack parity (password-protected uploads, `/uploads/photos`, `/uploads/videos`, and SQLite persistence).
+- **Linking GitHub Pages to the Backend**: Set `window.LUMEN_API_BASE = 'https://your-service.onrender.com'` in `public/config.js` and `ALLOWED_ORIGIN=https://dinshu-18s.github.io` on the backend, or open the Render/Railway URL directly.

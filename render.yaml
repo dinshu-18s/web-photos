@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: web-photos-gallery
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    envVars:
+      - key: NODE_VERSION
+        value: 22.14.0
+      - key: UPLOAD_PASSWORD
+        value: admin123
+      - key: STORAGE_PROVIDER
+        value: local
+      - key: ALLOWED_ORIGIN
+        value: https://dinshu-18s.github.io
