@@ -27,33 +27,55 @@ fs.mkdirSync(DATA_DIR, { recursive: true });
 const storageProvider = createStorageProvider({ uploadsDir: UPLOADS_DIR });
 
 // SQLite setup (built-in node:sqlite)
-const db = new DatabaseSync(DB_PATH);
-db.exec(`
-  PRAGMA journal_mode = WAL;
-  CREATE TABLE IF NOT EXISTS media (
-    id TEXT PRIMARY KEY,
-    type TEXT NOT NULL CHECK(type IN ('photo', 'video')),
-    filename TEXT NOT NULL,
-    original_name TEXT NOT NULL,
-    mime_type TEXT NOT NULL,
-    size INTEGER NOT NULL,
-    caption TEXT NOT NULL DEFAULT '',
-    storage_provider TEXT NOT NULL DEFAULT 'local',
-    storage_key TEXT NOT NULL DEFAULT '',
-    created_at TEXT NOT NULL
-  );
-  CREATE INDEX IF NOT EXISTS idx_media_type_created ON media(type, created_at DESC);
-`);
+function openGalleryDatabase(dbPath) {
+  const conn = new DatabaseSync(dbPath);
+  try {
+    conn.exec(`PRAGMA journal_mode = DELETE;`);
+  } catch {
+    // Continue if journal mode pragma cannot switch
+  }
+  conn.exec(`
+    CREATE TABLE IF NOT EXISTS media (
+      id TEXT PRIMARY KEY,
+      type TEXT NOT NULL CHECK(type IN ('photo', 'video')),
+      filename TEXT NOT NULL,
+      original_name TEXT NOT NULL,
+      mime_type TEXT NOT NULL,
+      size INTEGER NOT NULL,
+      caption TEXT NOT NULL DEFAULT '',
+      storage_provider TEXT NOT NULL DEFAULT 'local',
+      storage_key TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_media_type_created ON media(type, created_at DESC);
+  `);
 
-// Ensure columns exist if upgrading an earlier gallery.db
-const existingColumns = new Set(
-  db.prepare(`PRAGMA table_info(media)`).all().map((col) => col.name)
-);
-if (!existingColumns.has('storage_provider')) {
-  db.exec(`ALTER TABLE media ADD COLUMN storage_provider TEXT NOT NULL DEFAULT 'local'`);
+  const existingColumns = new Set(
+    conn.prepare(`PRAGMA table_info(media)`).all().map((col) => col.name)
+  );
+  if (!existingColumns.has('storage_provider')) {
+    conn.exec(`ALTER TABLE media ADD COLUMN storage_provider TEXT NOT NULL DEFAULT 'local'`);
+  }
+  if (!existingColumns.has('storage_key')) {
+    conn.exec(`ALTER TABLE media ADD COLUMN storage_key TEXT NOT NULL DEFAULT ''`);
+  }
+  return conn;
 }
-if (!existingColumns.has('storage_key')) {
-  db.exec(`ALTER TABLE media ADD COLUMN storage_key TEXT NOT NULL DEFAULT ''`);
+
+let db;
+try {
+  db = openGalleryDatabase(DB_PATH);
+  db.prepare(`SELECT COUNT(*) AS count FROM media`).get();
+} catch (err) {
+  console.warn('Recovering SQLite database after initialization error:', err.message);
+  try {
+    if (db) db.close();
+  } catch {}
+  for (const suffix of ['', '-wal', '-shm']) {
+    const file = `${DB_PATH}${suffix}`;
+    if (fs.existsSync(file)) fs.unlinkSync(file);
+  }
+  db = openGalleryDatabase(DB_PATH);
 }
 
 const PHOTO_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.gif']);
@@ -250,26 +272,47 @@ function formatMediaRow(row) {
   };
 }
 
-const insertMediaStmt = db.prepare(`
-  INSERT INTO media (id, type, filename, original_name, mime_type, size, caption, storage_provider, storage_key, created_at)
-  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-`);
+function insertMediaRecord(record) {
+  db.prepare(`
+    INSERT INTO media (id, type, filename, original_name, mime_type, size, caption, storage_provider, storage_key, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    record.id,
+    record.type,
+    record.filename,
+    record.original_name,
+    record.mime_type,
+    record.size,
+    record.caption,
+    record.storage_provider,
+    record.storage_key,
+    record.created_at
+  );
+}
 
-const listMediaStmt = db.prepare(`
-  SELECT id, type, filename, original_name, mime_type, size, caption, storage_provider, storage_key, created_at
-  FROM media
-  ORDER BY created_at DESC, rowid DESC
-`);
+function listMediaRecords() {
+  return db
+    .prepare(`
+      SELECT id, type, filename, original_name, mime_type, size, caption, storage_provider, storage_key, created_at
+      FROM media
+      ORDER BY created_at DESC, rowid DESC
+    `)
+    .all();
+}
 
-const getMediaByIdStmt = db.prepare(`
-  SELECT id, type, filename, original_name, mime_type, size, caption, storage_provider, storage_key, created_at
-  FROM media
-  WHERE id = ?
-`);
+function getMediaRecordById(id) {
+  return db
+    .prepare(`
+      SELECT id, type, filename, original_name, mime_type, size, caption, storage_provider, storage_key, created_at
+      FROM media
+      WHERE id = ?
+    `)
+    .get(id);
+}
 
-const deleteMediaByIdStmt = db.prepare(`
-  DELETE FROM media WHERE id = ?
-`);
+function deleteMediaRecordById(id) {
+  db.prepare(`DELETE FROM media WHERE id = ?`).run(id);
+}
 
 const app = express();
 app.set('trust proxy', 1);
@@ -345,7 +388,7 @@ app.post('/api/auth/logout', (req, res) => {
 
 // Public media listing
 app.get('/api/media', (_req, res) => {
-  const rows = listMediaStmt.all();
+  const rows = listMediaRecords();
   const items = rows.map(formatMediaRow);
   const photos = items.filter((item) => item.type === 'photo');
   const videos = items.filter((item) => item.type === 'video');
@@ -436,18 +479,7 @@ app.post(
           created_at: new Date().toISOString(),
         };
 
-        insertMediaStmt.run(
-          record.id,
-          record.type,
-          record.filename,
-          record.original_name,
-          record.mime_type,
-          record.size,
-          record.caption,
-          record.storage_provider,
-          record.storage_key,
-          record.created_at
-        );
+        insertMediaRecord(record);
         createdItems.push(formatMediaRow(record));
       }
     } catch (err) {
@@ -474,12 +506,12 @@ app.post(
 
 // Protected delete endpoint
 app.delete('/api/media/:id', requireUploadAuth, async (req, res) => {
-  const row = getMediaByIdStmt.get(req.params.id);
+  const row = getMediaRecordById(req.params.id);
   if (!row) {
     return res.status(404).json({ ok: false, error: 'Media item not found.' });
   }
 
-  deleteMediaByIdStmt.run(row.id);
+  deleteMediaRecordById(row.id);
 
   await storageProvider.deleteFile({
     storageKey: row.storage_key,
