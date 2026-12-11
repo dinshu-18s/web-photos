@@ -2,10 +2,25 @@
   'use strict';
 
   const THEME_STORAGE_KEY = 'lumen_theme';
+  const GITHUB_SESSION_KEY = 'lumen_github_session';
   const API_BASE = String(window.LUMEN_API_BASE || '').replace(/\/+$/, '');
   const FETCH_CREDENTIALS = API_BASE ? 'include' : 'same-origin';
   const PHOTO_EXTS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.gif']);
   const VIDEO_EXTS = new Set(['.mp4', '.webm', '.mov']);
+  const GITHUB_MAX_BYTES = 50 * 1024 * 1024;
+
+  function detectGitHubRepo() {
+    const configured = String(window.LUMEN_GITHUB_REPO || '').trim();
+    if (configured && configured.includes('/')) return configured;
+    const host = window.location.hostname || '';
+    if (host.endsWith('.github.io')) {
+      const owner = host.split('.')[0];
+      const seg = window.location.pathname.split('/').filter(Boolean)[0];
+      const repo = seg || `${owner}.github.io`;
+      return `${owner}/${repo}`;
+    }
+    return '';
+  }
 
   function apiUrl(endpoint) {
     return `${API_BASE}${endpoint}`;
@@ -29,6 +44,7 @@
     videos: [],
     isUnlocked: false,
     staticHostMode: false,
+    githubSession: null,
     lightboxIndex: -1,
     activeVideo: null,
     queuedFiles: [],
@@ -211,7 +227,31 @@
     );
   }
 
-  // Auth / Session (HTTP-only cookie managed by server)
+  // Auth / Session (HTTP-only cookie on Node backend, or tab sessionStorage token on GitHub Pages)
+  function getStoredGitHubSession() {
+    try {
+      const raw = sessionStorage.getItem(GITHUB_SESSION_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      return parsed && parsed.token && parsed.repo ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function setGitHubSession(session) {
+    state.githubSession = session || null;
+    try {
+      if (session) {
+        sessionStorage.setItem(GITHUB_SESSION_KEY, JSON.stringify(session));
+      } else {
+        sessionStorage.removeItem(GITHUB_SESSION_KEY);
+      }
+    } catch {
+      // Ignore storage errors
+    }
+  }
+
   function setUnlocked(unlocked) {
     state.isUnlocked = Boolean(unlocked);
     sessionBadge.classList.toggle('hidden', !state.isUnlocked);
@@ -223,14 +263,23 @@
       authForm.classList.add('hidden');
       uploadForm.classList.remove('hidden');
       uploadModalTitle.textContent = 'Upload Media';
-      uploadModalSubtitle.textContent =
-        'Photos and videos are automatically sorted into their sections.';
+      uploadModalSubtitle.textContent = state.staticHostMode
+        ? 'Select photos or videos from your computer to publish directly to GitHub.'
+        : 'Photos and videos are automatically sorted into their sections.';
     } else {
       uploadForm.classList.add('hidden');
       authForm.classList.remove('hidden');
-      uploadModalTitle.textContent = 'Unlock Uploader';
-      uploadModalSubtitle.textContent =
-        'Enter the upload password to unlock uploads for this browser session.';
+      if (state.staticHostMode) {
+        const repo = detectGitHubRepo() || 'your GitHub repo';
+        uploadModalTitle.textContent = 'Unlock GitHub Uploader';
+        uploadModalSubtitle.textContent = `Enter a GitHub Personal Access Token with Contents write access to ${repo}.`;
+        passwordInput.placeholder = 'Paste GitHub token (github_pat_... or ghp_...)';
+      } else {
+        uploadModalTitle.textContent = 'Unlock Uploader';
+        uploadModalSubtitle.textContent =
+          'Enter the upload password to unlock uploads for this browser session.';
+        passwordInput.placeholder = 'Enter upload password';
+      }
     }
   }
 
@@ -241,6 +290,10 @@
       if (!res.ok || !contentType.includes('application/json')) {
         if (res.status === 404 || !contentType.includes('application/json')) {
           state.staticHostMode = true;
+          const gh = getStoredGitHubSession();
+          state.githubSession = gh;
+          setUnlocked(Boolean(gh));
+          return;
         }
         setUnlocked(false);
         return;
@@ -249,6 +302,13 @@
       const data = await res.json();
       setUnlocked(Boolean(data.authenticated));
     } catch {
+      if (state.staticHostMode || !API_BASE) {
+        state.staticHostMode = true;
+        const gh = getStoredGitHubSession();
+        state.githubSession = gh;
+        setUnlocked(Boolean(gh));
+        return;
+      }
       setUnlocked(false);
     }
   }
@@ -610,6 +670,176 @@
     syncBodyModalState();
   }
 
+  // GitHub REST API helpers (used when hosted statically on GitHub Pages)
+  function githubHeaders(token, hasJsonBody = false) {
+    const headers = {
+      Accept: 'application/vnd.github+json',
+      Authorization: `Bearer ${token}`,
+      'X-GitHub-Api-Version': '2022-11-28',
+    };
+    if (hasJsonBody) headers['Content-Type'] = 'application/json';
+    return headers;
+  }
+
+  function sanitizeUploadFilename(name) {
+    const ext = getFileExtension(name) || '.bin';
+    const base = stripExtension(name)
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 48) || 'media';
+    const suffix = Math.random().toString(36).slice(2, 7);
+    return `${Date.now()}-${suffix}-${base}${ext}`;
+  }
+
+  function fileToBase64(file) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const result = String(reader.result || '');
+        const comma = result.indexOf(',');
+        resolve(comma >= 0 ? result.slice(comma + 1) : result);
+      };
+      reader.onerror = () => reject(new Error(`Could not read "${file.name}".`));
+      reader.readAsDataURL(file);
+    });
+  }
+
+  function utf8ToBase64(text) {
+    const bytes = new TextEncoder().encode(text);
+    let binary = '';
+    for (let i = 0; i < bytes.length; i += 1) {
+      binary += String.fromCharCode(bytes[i]);
+    }
+    return btoa(binary);
+  }
+
+  function base64ToUtf8(b64) {
+    const clean = String(b64 || '').replace(/\s+/g, '');
+    const binary = atob(clean);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return new TextDecoder().decode(bytes);
+  }
+
+  function githubPutFileWithProgress(repo, filePath, bodyObj, token, onProgress) {
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      const encodedPath = filePath.split('/').map(encodeURIComponent).join('/');
+      xhr.open('PUT', `https://api.github.com/repos/${repo}/contents/${encodedPath}`, true);
+      xhr.setRequestHeader('Accept', 'application/vnd.github+json');
+      xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+      xhr.setRequestHeader('X-GitHub-Api-Version', '2022-11-28');
+      xhr.setRequestHeader('Content-Type', 'application/json');
+
+      xhr.upload.onprogress = (evt) => {
+        if (evt.lengthComputable && typeof onProgress === 'function') {
+          onProgress(evt.loaded / evt.total);
+        }
+      };
+
+      xhr.onload = () => {
+        let data = {};
+        try {
+          data = JSON.parse(xhr.responseText || '{}');
+        } catch {
+          data = {};
+        }
+        if (xhr.status === 401 || xhr.status === 403) {
+          reject(Object.assign(new Error(data.message || 'GitHub token rejected or expired.'), { status: xhr.status }));
+          return;
+        }
+        if (xhr.status < 200 || xhr.status >= 300) {
+          reject(new Error(data.message || `GitHub upload failed (${xhr.status}).`));
+          return;
+        }
+        resolve(data);
+      };
+
+      xhr.onerror = () => reject(new Error('Network error uploading to GitHub.'));
+      xhr.send(JSON.stringify(bodyObj));
+    });
+  }
+
+  async function updateGitHubCaptions(gh, newEntries) {
+    if (!newEntries || Object.keys(newEntries).length === 0) return;
+    const captionsPath = 'public/media/captions.json';
+    const apiEndpoint = `https://api.github.com/repos/${gh.repo}/contents/${captionsPath}?ref=${encodeURIComponent(gh.branch)}`;
+
+    let existing = {};
+    let sha = undefined;
+    try {
+      const res = await fetch(apiEndpoint, { headers: githubHeaders(gh.token) });
+      if (res.ok) {
+        const data = await res.json();
+        sha = data.sha;
+        existing = JSON.parse(base64ToUtf8(data.content) || '{}');
+      }
+    } catch {
+      existing = {};
+    }
+
+    const merged = { ...existing, ...newEntries };
+    const body = {
+      message: 'Update media captions via Lumen Gallery',
+      content: utf8ToBase64(JSON.stringify(merged, null, 2) + '\n'),
+      branch: gh.branch,
+    };
+    if (sha) body.sha = sha;
+    await githubPutFileWithProgress(gh.repo, captionsPath, body, gh.token);
+  }
+
+  async function deleteFromGitHub(item) {
+    const gh = state.githubSession;
+    if (!gh) {
+      setUnlocked(false);
+      showToast('GitHub session expired. Please unlock again.');
+      return;
+    }
+
+    const folder = item.type === 'video' ? 'videos' : 'photos';
+    const repoPath = `public/media/${folder}/${item.filename}`;
+    const encodedPath = repoPath.split('/').map(encodeURIComponent).join('/');
+    const url = `https://api.github.com/repos/${gh.repo}/contents/${encodedPath}?ref=${encodeURIComponent(gh.branch)}`;
+
+    const metaRes = await fetch(url, { headers: githubHeaders(gh.token) });
+    if (metaRes.status === 401 || metaRes.status === 403) {
+      setGitHubSession(null);
+      setUnlocked(false);
+      showToast('GitHub token expired or unauthorized.');
+      return;
+    }
+    if (!metaRes.ok) {
+      throw new Error('Could not locate file on GitHub (if just uploaded, wait ~30s for GitHub Actions).');
+    }
+    const meta = await metaRes.json();
+
+    const delRes = await fetch(`https://api.github.com/repos/${gh.repo}/contents/${encodedPath}`, {
+      method: 'DELETE',
+      headers: githubHeaders(gh.token, true),
+      body: JSON.stringify({
+        message: `Delete ${item.filename} via Lumen Gallery`,
+        sha: meta.sha,
+        branch: gh.branch,
+      }),
+    });
+    if (!delRes.ok) {
+      const errData = await delRes.json().catch(() => ({}));
+      throw new Error(errData.message || 'GitHub delete failed.');
+    }
+
+    if (item.type === 'photo') {
+      state.photos = state.photos.filter((p) => p.id !== item.id);
+    } else {
+      state.videos = state.videos.filter((v) => v.id !== item.id);
+    }
+    renderHomeCards();
+    renderPhotos();
+    renderVideos();
+  }
+
   // Delete Media (only when upload session is unlocked)
   async function deleteMediaItem(id) {
     if (!state.isUnlocked) return;
@@ -617,25 +847,31 @@
     if (!confirmed) return;
 
     try {
-      const res = await fetch(apiUrl(`/api/media/${encodeURIComponent(id)}`), {
-        method: 'DELETE',
-        credentials: FETCH_CREDENTIALS,
-      });
-      const data = await res.json();
-      if (res.status === 401) {
-        setUnlocked(false);
-        showToast('Upload session expired. Please unlock again.');
-        return;
-      }
-      if (!res.ok) {
-        throw new Error(data.error || 'Could not delete item.');
-      }
-
       const wasLightbox = !lightboxModal.classList.contains('hidden');
       const prevIndex = state.lightboxIndex;
       const wasVideo = !videoModal.classList.contains('hidden');
 
-      await loadMedia();
+      if (state.staticHostMode) {
+        const target =
+          state.photos.find((p) => p.id === id) || state.videos.find((v) => v.id === id);
+        if (!target) throw new Error('Media item not found.');
+        await deleteFromGitHub(target);
+      } else {
+        const res = await fetch(apiUrl(`/api/media/${encodeURIComponent(id)}`), {
+          method: 'DELETE',
+          credentials: FETCH_CREDENTIALS,
+        });
+        const data = await res.json();
+        if (res.status === 401) {
+          setUnlocked(false);
+          showToast('Upload session expired. Please unlock again.');
+          return;
+        }
+        if (!res.ok) {
+          throw new Error(data.error || 'Could not delete item.');
+        }
+        await loadMedia();
+      }
 
       if (wasLightbox) {
         if (state.photos.length === 0) {
@@ -648,7 +884,11 @@
       if (wasVideo) {
         closeVideoModal();
       }
-      showToast('Media deleted.');
+      showToast(
+        state.staticHostMode
+          ? 'Deleted on GitHub! Live site updates in ~30–60s.'
+          : 'Media deleted.'
+      );
     } catch (err) {
       showToast(err.message || 'Delete failed.');
     }
@@ -661,11 +901,6 @@
     uploadError.classList.add('hidden');
     uploadError.textContent = '';
     await syncServerSession();
-    if (state.staticHostMode && !state.isUnlocked) {
-      authError.textContent =
-        'GitHub Pages hosts static files only. To add photos or videos using only GitHub, upload them into public/media/photos or public/media/videos in your repository.';
-      authError.classList.remove('hidden');
-    }
     uploadModal.classList.remove('hidden');
     syncBodyModalState();
     if (!state.isUnlocked) {
@@ -817,10 +1052,14 @@
   });
 
   lockSessionBtn.addEventListener('click', async () => {
-    try {
-      await fetch(apiUrl('/api/auth/logout'), { method: 'POST', credentials: FETCH_CREDENTIALS });
-    } catch {
-      // Ignore network errors on logout
+    if (state.staticHostMode) {
+      setGitHubSession(null);
+    } else {
+      try {
+        await fetch(apiUrl('/api/auth/logout'), { method: 'POST', credentials: FETCH_CREDENTIALS });
+      } catch {
+        // Ignore network errors on logout
+      }
     }
     clearQueuedFiles();
     setUnlocked(false);
@@ -836,14 +1075,39 @@
     togglePasswordBtn.setAttribute('aria-label', isPassword ? 'Hide password' : 'Show password');
   });
 
+  async function verifyGitHubToken(token) {
+    const repo = detectGitHubRepo();
+    if (!repo) {
+      throw new Error('Could not determine GitHub repository. Set window.LUMEN_GITHUB_REPO in public/config.js.');
+    }
+    const res = await fetch(`https://api.github.com/repos/${repo}`, {
+      headers: githubHeaders(token),
+    });
+    if (res.status === 401 || res.status === 403 || res.status === 404) {
+      throw new Error(`Invalid GitHub token or no access to ${repo}.`);
+    }
+    if (!res.ok) {
+      throw new Error(`GitHub verification failed (${res.status}).`);
+    }
+    const data = await res.json();
+    if (!data.permissions || !data.permissions.push) {
+      throw new Error(`This token lacks Contents write (push) permission for ${repo}.`);
+    }
+    const session = { token, repo, branch: data.default_branch || 'main' };
+    setGitHubSession(session);
+    return session;
+  }
+
   authForm.addEventListener('submit', async (e) => {
     e.preventDefault();
     authError.classList.add('hidden');
     authError.textContent = '';
 
-    const password = passwordInput.value;
+    const password = passwordInput.value.trim();
     if (!password) {
-      authError.textContent = 'Please enter the upload password.';
+      authError.textContent = state.staticHostMode
+        ? 'Please paste your GitHub Personal Access Token.'
+        : 'Please enter the upload password.';
       authError.classList.remove('hidden');
       return;
     }
@@ -852,6 +1116,14 @@
     unlockBtn.textContent = 'Verifying...';
 
     try {
+      if (state.staticHostMode) {
+        await verifyGitHubToken(password);
+        passwordInput.value = '';
+        setUnlocked(true);
+        showToast('GitHub uploader unlocked for this tab.');
+        return;
+      }
+
       const res = await fetch(apiUrl('/api/auth/verify'), {
         method: 'POST',
         credentials: FETCH_CREDENTIALS,
@@ -861,9 +1133,10 @@
       const contentType = res.headers.get('content-type') || '';
       if (res.status === 404 || !contentType.includes('application/json')) {
         state.staticHostMode = true;
-        authError.textContent =
-          'Uploads require the Node.js backend server. Run "npm start" locally or deploy server.js and set LUMEN_API_BASE in public/config.js.';
-        authError.classList.remove('hidden');
+        await verifyGitHubToken(password);
+        passwordInput.value = '';
+        setUnlocked(true);
+        showToast('GitHub uploader unlocked for this tab.');
         return;
       }
       const data = await res.json();
@@ -879,9 +1152,12 @@
       passwordInput.value = '';
       setUnlocked(true);
       showToast('Uploader unlocked for this session.');
-    } catch {
-      authError.textContent = 'Network error verifying password. Please try again.';
+    } catch (err) {
+      authError.textContent =
+        err && err.message ? err.message : 'Network error verifying credentials. Please try again.';
       authError.classList.remove('hidden');
+      passwordInput.focus();
+      passwordInput.select();
     } finally {
       unlockBtn.disabled = false;
       unlockBtn.textContent = 'Unlock Uploader';
@@ -940,6 +1216,130 @@
     if (!state.isUploading) clearQueuedFiles();
   });
 
+  async function handleGitHubUpload(entries, caption) {
+    const gh = state.githubSession;
+    if (!gh) {
+      setUnlocked(false);
+      throw new Error('GitHub upload session expired. Please enter your token again.');
+    }
+
+    const oversized = entries.filter((e) => e.file.size > GITHUB_MAX_BYTES).map((e) => e.file.name);
+    if (oversized.length > 0) {
+      throw new Error(
+        `File(s) exceed the 50 MB browser-to-GitHub limit: ${oversized.join(', ')}. Upload larger files directly on GitHub or via git push.`
+      );
+    }
+
+    state.isUploading = true;
+    submitUploadBtn.disabled = true;
+    submitUploadBtn.textContent = 'Uploading to GitHub...';
+    uploadProgressWrap.classList.remove('hidden');
+    uploadProgressBar.style.width = '0%';
+    uploadProgressPct.textContent = '0%';
+    renderQueuedFiles();
+
+    const uploadedItems = [];
+    const newCaptions = {};
+
+    try {
+      for (let i = 0; i < entries.length; i += 1) {
+        const entry = entries[i];
+        const folder = entry.kind === 'video' ? 'videos' : 'photos';
+        const safeFilename = sanitizeUploadFilename(entry.file.name);
+        const repoPath = `public/media/${folder}/${safeFilename}`;
+
+        uploadProgressStatus.textContent = `Uploading ${i + 1} of ${entries.length}: ${entry.file.name}`;
+        const base64Content = await fileToBase64(entry.file);
+
+        const putRes = await githubPutFileWithProgress(
+          gh.repo,
+          repoPath,
+          {
+            message: `Upload ${entry.file.name} via Lumen Gallery`,
+            content: base64Content,
+            branch: gh.branch,
+          },
+          gh.token,
+          (fraction) => {
+            const overallPct = Math.min(
+              99,
+              Math.round(((i + fraction) / entries.length) * 100)
+            );
+            uploadProgressBar.style.width = `${overallPct}%`;
+            uploadProgressPct.textContent = `${overallPct}%`;
+          }
+        );
+
+        if (caption) {
+          newCaptions[`${folder}/${safeFilename}`] = caption;
+        }
+
+        const localPreviewUrl = URL.createObjectURL(entry.file);
+        uploadedItems.push({
+          id: `${folder}-${safeFilename}`,
+          type: entry.kind,
+          filename: safeFilename,
+          originalName: entry.file.name,
+          size: entry.file.size,
+          caption,
+          createdAt: new Date().toISOString(),
+          url: localPreviewUrl || (putRes.content && putRes.content.download_url) || '',
+        });
+      }
+
+      if (Object.keys(newCaptions).length > 0) {
+        uploadProgressStatus.textContent = 'Saving captions...';
+        await updateGitHubCaptions(gh, newCaptions);
+      }
+
+      uploadProgressBar.style.width = '100%';
+      uploadProgressPct.textContent = '100%';
+
+      const newPhotos = uploadedItems.filter((item) => item.type === 'photo');
+      const newVideos = uploadedItems.filter((item) => item.type === 'video');
+      state.photos = [...newPhotos, ...state.photos];
+      state.videos = [...newVideos, ...state.videos];
+
+      captionInput.value = '';
+      clearQueuedFiles();
+      state.isUploading = false;
+      submitUploadBtn.textContent = 'Upload Media';
+      uploadProgressWrap.classList.add('hidden');
+      closeUploadModal();
+
+      renderHomeCards();
+      renderPhotos();
+      renderVideos();
+
+      if (newVideos.length > 0 && newPhotos.length === 0) {
+        switchTab('videos');
+      } else if (newPhotos.length > 0 && newVideos.length === 0) {
+        switchTab('photos');
+      } else if (uploadedItems[0]) {
+        switchTab(uploadedItems[0].type === 'video' ? 'videos' : 'photos');
+      }
+
+      const parts = [];
+      if (newPhotos.length > 0) parts.push(`${newPhotos.length} ${newPhotos.length === 1 ? 'photo' : 'photos'}`);
+      if (newVideos.length > 0) parts.push(`${newVideos.length} ${newVideos.length === 1 ? 'video' : 'videos'}`);
+      showToast(`Uploaded ${parts.join(' and ')} to GitHub! Live site updates in ~30–60s.`);
+    } catch (err) {
+      state.isUploading = false;
+      submitUploadBtn.textContent = 'Upload Media';
+      uploadProgressWrap.classList.add('hidden');
+      if (err && (err.status === 401 || err.status === 403)) {
+        setGitHubSession(null);
+        setUnlocked(false);
+        authError.textContent = err.message;
+        authError.classList.remove('hidden');
+      } else {
+        uploadError.textContent = (err && err.message) || 'GitHub upload failed.';
+        uploadError.classList.remove('hidden');
+      }
+      renderQueuedFiles();
+    }
+  }
+
   uploadForm.addEventListener('submit', (e) => {
     e.preventDefault();
     if (state.isUploading || state.queuedFiles.length === 0) return;
@@ -947,11 +1347,17 @@
     uploadError.classList.add('hidden');
     uploadError.textContent = '';
 
+    const caption = captionInput.value.trim();
+
+    if (state.staticHostMode) {
+      handleGitHubUpload([...state.queuedFiles], caption);
+      return;
+    }
+
     const formData = new FormData();
     state.queuedFiles.forEach((entry) => {
       formData.append('files', entry.file);
     });
-    const caption = captionInput.value.trim();
     if (caption) {
       formData.append('caption', caption);
     }
