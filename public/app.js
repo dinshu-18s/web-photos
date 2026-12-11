@@ -13,7 +13,7 @@
 
   function resolveMediaUrl(url) {
     if (!url) return '';
-    if (/^https?:\/\//i.test(url)) return url;
+    if (/^https?:\/\//i.test(url) || url.startsWith('./')) return url;
     return `${API_BASE}${url}`;
   }
 
@@ -456,17 +456,38 @@
     videosGrid.appendChild(fragment);
   }
 
+  async function loadStaticManifest() {
+    try {
+      const staticRes = await fetch('./media.json', { cache: 'no-store' });
+      const staticType = staticRes.headers.get('content-type') || '';
+      if (staticRes.ok && staticType.includes('application/json')) {
+        const manifest = await staticRes.json();
+        state.photos = Array.isArray(manifest.photos)
+          ? manifest.photos.map((item) => ({ ...item, url: resolveMediaUrl(item.url) }))
+          : [];
+        state.videos = Array.isArray(manifest.videos)
+          ? manifest.videos.map((item) => ({ ...item, url: resolveMediaUrl(item.url) }))
+          : [];
+      } else {
+        state.photos = [];
+        state.videos = [];
+      }
+    } catch {
+      state.photos = [];
+      state.videos = [];
+    }
+    renderHomeCards();
+    renderPhotos();
+    renderVideos();
+  }
+
   async function loadMedia() {
     try {
       const res = await fetch(apiUrl('/api/media'));
       const contentType = res.headers.get('content-type') || '';
       if (res.status === 404 || !contentType.includes('application/json')) {
         state.staticHostMode = true;
-        state.photos = [];
-        state.videos = [];
-        renderHomeCards();
-        renderPhotos();
-        renderVideos();
+        await loadStaticManifest();
         return;
       }
       if (!res.ok) throw new Error('Failed to load gallery media.');
@@ -483,12 +504,15 @@
       renderVideos();
     } catch (err) {
       photosLoading.classList.add('hidden');
+      if (state.staticHostMode || !API_BASE) {
+        state.staticHostMode = true;
+        await loadStaticManifest();
+        return;
+      }
       renderHomeCards();
       renderPhotos();
       renderVideos();
-      if (!state.staticHostMode) {
-        showToast(err.message || 'Could not load media.');
-      }
+      showToast(err.message || 'Could not load media.');
     }
   }
 
@@ -637,6 +661,11 @@
     uploadError.classList.add('hidden');
     uploadError.textContent = '';
     await syncServerSession();
+    if (state.staticHostMode && !state.isUnlocked) {
+      authError.textContent =
+        'GitHub Pages hosts static files only. To add photos or videos using only GitHub, upload them into public/media/photos or public/media/videos in your repository.';
+      authError.classList.remove('hidden');
+    }
     uploadModal.classList.remove('hidden');
     syncBodyModalState();
     if (!state.isUnlocked) {
